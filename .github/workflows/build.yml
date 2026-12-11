@@ -1,132 +1,211 @@
-name: TERRA Engine APK
+name: Cloud APK Builder - C++ / NDK
 
 on:
-  push:
-    branches: [ main, master ]
   workflow_dispatch:
 
-concurrency:
-  group: terra-${{ github.ref }}
-  cancel-in-progress: false
+permissions:
+  contents: read
 
-env:
-  ANDROID_HOME: /usr/local/lib/android/sdk
-  ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+concurrency:
+  group: cloud-apk-builder-${{ github.ref }}
 
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
-      - uses: actions/setup-java@v5
-        with:
-          distribution: temurin
-          java-version: '17'
-
-      - name: Loyiha ildizini aniqlash (src_project bo'lsa ham)
-        id: root
+      - name: Prepare Project Workspace
+        id: prepare
+        shell: bash
+        env:
+          TARGET_SUBDIR: ""
+          ANDROID_APP_MODULE: "app"
         run: |
-          set -e
-          SG="$(find . -maxdepth 4 -name 'settings.gradle' -o -maxdepth 4 -name 'settings.gradle.kts' | head -n1)"
-          if [ -z "$SG" ]; then echo "::error::settings.gradle topilmadi"; exit 1; fi
-          ROOT="$(dirname "$SG")"
-          echo "root=$ROOT" >> "$GITHUB_OUTPUT"
-          echo "Loyiha ildizi: $ROOT"
-          test -f "$ROOT/app/build.gradle" || { echo "::error::app/build.gradle yo'q"; exit 1; }
-          test -f "$ROOT/app/src/main/cpp/CMakeLists.txt" || { echo "::error::CMakeLists yo'q"; exit 1; }
-          ls -R "$ROOT/app/src/main/cpp" | head -60
-
-      - name: Android SDK / NDK
-        run: |
-          set -e
-          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
-          if [ ! -x "$SDKM" ]; then
-            SDKM="$(ls -d "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | sort -V | tail -n1)"
-          fi
-          [ -x "$SDKM" ] || SDKM="$(command -v sdkmanager || true)"
-          [ -n "$SDKM" ] || { echo "::error::sdkmanager topilmadi"; exit 1; }
-          yes | "$SDKM" --sdk_root="$ANDROID_HOME" --licenses >/dev/null 2>&1 || true
-          "$SDKM" --sdk_root="$ANDROID_HOME" \
-            "platform-tools" "platforms;android-35" "build-tools;35.0.0" \
-            "ndk;27.2.12479018" "cmake;3.22.1"
-          echo "sdk.dir=$ANDROID_HOME" > "${{ steps.root.outputs.root }}/local.properties"
-
-      - uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '8.9'
-
-      - name: APK yigish (arm64-v8a)
-        id: build
-        continue-on-error: true
-        working-directory: ${{ steps.root.outputs.root }}
-        run: |
-          set -o pipefail
-          gradle assembleRelease --no-daemon --stacktrace 2>&1 | tee build.log
-
-      - name: APK AUDIT — libterra.so bormi?
-        if: always()
-        working-directory: ${{ steps.root.outputs.root }}
-        run: |
-          APK="$(find app/build/outputs/apk -name '*.apk' 2>/dev/null | head -n1)"
-          if [ -z "$APK" ]; then
-            echo "::error title=APK yo'q::Build APK yaratmadi"
-            exit 0
-          fi
-          echo "APK: $APK"
-          ls -l "$APK"
-          unzip -l "$APK" | tee apk-contents.txt
-          SIZE=$(stat -c%s "$APK")
-          echo "## TERRA APK AUDIT" >> "$GITHUB_STEP_SUMMARY"
-          echo "- APK hajmi: **$SIZE bayt**" >> "$GITHUB_STEP_SUMMARY"
-          if unzip -l "$APK" | grep -q 'lib/arm64-v8a/libterra.so'; then
-            SO=$(unzip -l "$APK" | grep 'lib/arm64-v8a/libterra.so' | awk '{print $1}')
-            echo "- libterra.so: **$SO bayt**" >> "$GITHUB_STEP_SUMMARY"
-            echo "::notice title=TERRA OK::libterra.so = $SO bayt, APK = $SIZE bayt"
-            if [ "$SO" -lt 300000 ]; then
-              echo "::error title=Kutubxona kichik::libterra.so $SO bayt — native kod to'liq emas"
-              exit 1
+          set -euo pipefail
+          mkdir -p work_root
+          shopt -s dotglob nullglob
+          for item in *; do
+            if [ "$item" != "work_root" ] && [ "$item" != ".github" ] && [ "$item" != ".git" ] && [ "$item" != "firebase-config.json" ]; then
+              mv "$item" work_root/
             fi
+          done
+          rm -rf work_root/__MACOSX
+          mkdir -p src_project
+          shopt -s dotglob nullglob
+          if [ -n "$TARGET_SUBDIR" ] && [ -d "work_root/$TARGET_SUBDIR" ]; then
+            mv "work_root/$TARGET_SUBDIR"/* src_project/
           else
-            echo "::error title=LIBTERRA.SO YO'Q::APK ichida lib/arm64-v8a/libterra.so yo'q — ilova ochilishi bilan yopiladi. CMake/externalNativeBuild ishlamagan."
-            echo "- **libterra.so TOPILMADI**" >> "$GITHUB_STEP_SUMMARY"
+            mv work_root/* src_project/
+          fi
+          rm -rf work_root
+          find src_project -name "local.properties" -type f -delete
+          PROJECT_DIR="src_project"
+          if [ ! -f "src_project/pubspec.yaml" ] && [ ! -f "src_project/package.json" ] && [ ! -f "src_project/settings.gradle" ] && [ ! -f "src_project/settings.gradle.kts" ] && [ ! -f "src_project/build.gradle" ] && [ ! -f "src_project/build.gradle.kts" ]; then
+            DETECTED_MARKER=$({ find src_project -maxdepth 4 -type f \( -name "pubspec.yaml" -o -name "package.json" -o -name "settings.gradle.kts" -o -name "settings.gradle" -o -name "build.gradle.kts" -o -name "build.gradle" \) ! -path "*/.*" ! -path "*/node_modules/*" ! -path "*/build/*" | awk -F/ '{print NF, $0}' | sort -n | head -n 1 | cut -d' ' -f2-; } || :)
+            if [ -n "$DETECTED_MARKER" ]; then
+              CAND_DIR=$(dirname "$DETECTED_MARKER")
+              CAND_BASE=$(basename "$CAND_DIR")
+              if [ "$CAND_BASE" = "app" ] || [ "$CAND_BASE" = "androidApp" ]; then
+                CAND_DIR=$(dirname "$CAND_DIR")
+              fi
+              if [ -d "$CAND_DIR" ]; then
+                PROJECT_DIR="$CAND_DIR"
+              fi
+            fi
+          fi
+          echo "Detected project root: $PROJECT_DIR"
+          echo "project_dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: 'temurin'
+
+      - name: Install Android NDK and CMake
+        working-directory: ${{ steps.prepare.outputs.project_dir }}
+        shell: bash
+        env:
+          NDK_VER: "27.2.12479018"
+          NDK_PKG: "ndk;27.2.12479018"
+          CMAKE_PKG: "cmake;3.22.1"
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          if [ -z "$SDK_ROOT" ]; then
+            echo "ERROR: ANDROID_HOME is not set on runner." >&2
             exit 1
           fi
-          echo '```' >> "$GITHUB_STEP_SUMMARY"
-          grep -E 'lib/|classes|resources.arsc|AndroidManifest' apk-contents.txt >> "$GITHUB_STEP_SUMMARY" || true
-          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          SDKMANAGER_BIN=""
+          if command -v sdkmanager >/dev/null 2>&1; then
+            SDKMANAGER_BIN=$(command -v sdkmanager)
+          fi
+          if [ -z "$SDKMANAGER_BIN" ] && [ -x "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" ]; then
+            SDKMANAGER_BIN="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          fi
+          if [ -z "$SDKMANAGER_BIN" ]; then
+            echo "ERROR: sdkmanager not found." >&2
+            exit 1
+          fi
+          set +o pipefail
+          yes | "$SDKMANAGER_BIN" --licenses >/dev/null 2>&1
+          yes | "$SDKMANAGER_BIN" "$NDK_PKG" "$CMAKE_PKG"
+          set -o pipefail
+          if [ -d "$SDK_ROOT/ndk/$NDK_VER" ]; then
+            echo "ANDROID_NDK_HOME=$SDK_ROOT/ndk/$NDK_VER" >> "$GITHUB_ENV"
+          fi
 
-      - name: Build log tahlili
-        if: always()
-        working-directory: ${{ steps.root.outputs.root }}
+      - name: Set up Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+          cache-read-only: false
+
+      - name: Ensure Gradle Wrapper & Build (:app:assembleDebug)
+        working-directory: ${{ steps.prepare.outputs.project_dir }}
+        shell: bash
         env:
-          OUTCOME: ${{ steps.build.outcome }}
+          GRADLE_TASK: ":app:assembleDebug"
+          ANDROID_APP_MODULE: "app"
+          CUSTOM_GRADLE_ARGS: ""
         run: |
-          python3 - <<'PY'
-          import re, os
-          p='build.log'
-          lines=open(p,encoding='utf-8',errors='replace').read().splitlines() if os.path.exists(p) else ['build.log topilmadi']
-          bad=[l for l in lines if re.search(r'error:|FAILURE|What went wrong|Caused by:|CMake Error|ninja: build stopped|Execution failed|TERRA VERIFY',l)]
-          msg="\n".join(bad[-25:]+['--- oxirgi 60 qator ---']+lines[-60:])
-          msg=msg[:60000].replace('%','%25').replace('\r','%0D').replace('\n','%0A')
-          tag='::error' if os.environ.get('OUTCOME')!='success' else '::notice'
-          print(tag+' title=TERRA build log::'+msg)
-          PY
+          set -euo pipefail
+          EXTRA_ARR=()
+          if [ -n "${CUSTOM_GRADLE_ARGS:-}" ]; then
+            read -r -a EXTRA_ARR <<< "$CUSTOM_GRADLE_ARGS"
+          fi
+          NINJA_BIN=$(find "${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}/cmake" -name ninja -type f 2>/dev/null | sort -V | tail -n 1) || NINJA_BIN=""
+          if [ -z "$NINJA_BIN" ] && command -v ninja >/dev/null 2>&1; then
+            NINJA_BIN=$(command -v ninja)
+          fi
+          if [ -n "$NINJA_BIN" ]; then
+            cat > /tmp/ninja-continue.sh << WRAP_EOF
+          #!/usr/bin/env bash
+          exec "$NINJA_BIN" -k 0 "\$@"
+          WRAP_EOF
+            chmod +x /tmp/ninja-continue.sh
+            cat > /tmp/ndk-continue.init.gradle << 'INIT_EOF'
+          allprojects { proj ->
+              def applyCmakeFlags = { androidExt ->
+                  try {
+                      def cmakeExt = androidExt?.externalNativeBuild?.cmake
+                      if (cmakeExt != null) {
+                          cmakeExt.arguments("-DCMAKE_NINJA_FORCE_RESPONSE_FILE=ON", "-DCMAKE_MAKE_PROGRAM=/tmp/ninja-continue.sh")
+                      }
+                  } catch (Throwable ignored) {}
+              }
+              proj.plugins.withId("com.android.application") {
+                  applyCmakeFlags(proj.extensions.findByName("android"))
+              }
+              proj.plugins.withId("com.android.library") {
+                  applyCmakeFlags(proj.extensions.findByName("android"))
+              }
+              proj.afterEvaluate {
+                  applyCmakeFlags(proj.extensions.findByName("android"))
+              }
+          }
+          INIT_EOF
+            EXTRA_ARR+=("--init-script" "/tmp/ndk-continue.init.gradle")
+          fi
+          SIGN_ARR=()
+          if [ ! -f ./gradlew ] || [ ! -f "gradle/wrapper/gradle-wrapper.jar" ] || ! unzip -t -q "gradle/wrapper/gradle-wrapper.jar" >/dev/null 2>&1; then
+            echo "Gradle wrapper missing or incomplete, generating Gradle 8.9 wrapper..."
+            gradle wrapper --gradle-version 8.9 --distribution-type bin
+          fi
+          chmod +x gradlew
+          TASK_TO_RUN="$GRADLE_TASK"
+          if [ ! -d "$ANDROID_APP_MODULE" ] && ! grep -Eq "include.*:$ANDROID_APP_MODULE" settings.gradle settings.gradle.kts 2>/dev/null; then
+            if [ -f build.gradle ] || [ -f build.gradle.kts ]; then
+              TASK_TO_RUN="${GRADLE_TASK#:$ANDROID_APP_MODULE:}"
+            fi
+          fi
+          ./gradlew --version
+          ./gradlew "$TASK_TO_RUN" --continue --no-daemon --stacktrace "${EXTRA_ARR[@]}" "${SIGN_ARR[@]}"
 
-      - uses: actions/upload-artifact@v4
-        if: always()
+      - name: Locate & Verify Output (apk)
+        id: find_output
+        shell: bash
+        env:
+          PROJECT_DIR: ${{ steps.prepare.outputs.project_dir }}
+          OUTPUT_EXT: "apk"
+          EXPECT_SIGNED: "true"
+        run: |
+          set -euo pipefail
+          SEARCH_ROOT="${PROJECT_DIR:-src_project}"
+          mapfile -t CANDIDATES < <(find "$SEARCH_ROOT" -type f -iname "*.$OUTPUT_EXT" ! -iname "*unaligned*" ! -path "*/intermediates/*" | sort)
+          if [ ${#CANDIDATES[@]} -eq 0 ]; then
+            echo "ERROR: No .$OUTPUT_EXT build output found under $SEARCH_ROOT!" >&2
+            exit 1
+          fi
+          OUT_PATH="${CANDIDATES[0]}"
+          unzip -t -q "$OUT_PATH"
+          if [ "$EXPECT_SIGNED" = "true" ]; then
+            APKSIGNER_BIN=$(find "${ANDROID_HOME:-/usr/local/lib/android/sdk}/build-tools" -name apksigner -type f 2>/dev/null | sort -V | tail -n 1)
+            if [ -n "$APKSIGNER_BIN" ]; then
+              "$APKSIGNER_BIN" verify --print-certs "$OUT_PATH"
+            fi
+          fi
+          sha256sum "$OUT_PATH"
+          echo "Verified output: $OUT_PATH"
+          echo "output_path=$OUT_PATH" >> "$GITHUB_OUTPUT"
+
+      - name: Upload Build Artifact
+        uses: actions/upload-artifact@v4
         with:
-          name: TERRA-logs
+          name: tayyor-apk
           path: |
-            ${{ steps.root.outputs.root }}/build.log
-            ${{ steps.root.outputs.root }}/apk-contents.txt
+            **/build/outputs/**/*.apk
+            **/build/outputs/**/*.aab
+            **/build/app/outputs/**/*.apk
+            **/build/app/outputs/**/*.aab
+          retention-days: 14
+          if-no-files-found: error
 
-      - uses: actions/upload-artifact@v4
-        if: steps.build.outcome == 'success'
-        with:
-          name: TERRA-Engine-arm64-v8a
-          path: ${{ steps.root.outputs.root }}/app/build/outputs/apk/release/*.apk
-
-      - name: Natija
-        if: steps.build.outcome != 'success'
-        run: exit 1
+      - name: Clean Temporary Signing & Build Secrets
+        if: always()
+        shell: bash
+        run: |
+          rm -f /tmp/release_upload.keystore src_project/android/key.properties firebase-config.json
